@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebAuthn Fingerprint Login (Demo)</title>
+    <style>
+      body { font-family: system-ui, Arial; background:#0d1117; color:#fff; margin:0; padding:24px }
+      .wrap { max-width:900px; margin:0 auto }
+      header { display:flex; align-items:center; gap:16px }
+      h1 { margin:0; font-size:20px }
+      .grid { display:flex; gap:20px; margin-top:20px }
+      .card { background:#161b22; padding:18px; border-radius:10px; flex:1 }
+      label{display:block;margin-top:8px}
+      input, button, select { margin-top:6px; padding:8px; width:100%; border-radius:6px; border:1px solid #2f363d; background:#0b1115; color:#fff }
+      button.primary{ background:#238636; border:none }
+      pre{ background:#0b1115; padding:10px; border-radius:6px; overflow:auto; max-height:300px }
+      small.note{ color:#9aa5b1 }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>WebAuthn Fingerprint Login — Demo</h1>
+        <small class="note">Uses platform authenticator (Windows Hello / Touch ID) on localhost</small>
+      </header>
+
+      <div class="grid">
+        <div class="card">
+          <h3>1. Check WebAuthn Support</h3>
+          <button id="btn-check" class="primary">Check Browser Support</button>
+          <p><small id="support-result">Click to check WebAuthn support in your browser</small></p>
+        </div>
+      </div>
+      
+      <div class="grid">
+        <div class="card">
+          <h3>2. Register First</h3>
+          <div style="background:#0d1117;padding:10px;border-radius:4px;margin-bottom:10px">
+            <strong>Important:</strong> You must register before logging in. Registration creates your account and links it to your fingerprint/security key.
+          </div>
+          <label>Username <input id="reg-username" value="testuser" /></label>
+          <label>Display name <input id="reg-displayname" value="Test User" /></label>
+          <button id="btn-register" class="primary">Register with Windows Hello</button>
+          <div id="reg-status" style="margin-top:10px"></div>
+        </div>
+
+        <div class="card">
+          <h3>3. Then Login</h3>
+          <div style="background:#0d1117;padding:10px;border-radius:4px;margin-bottom:10px">
+            <strong>Note:</strong> Use the exact same username you registered with.
+          </div>
+          <label>Username <input id="auth-username" value="testuser" /></label>
+          <button id="btn-login" class="primary">Login with Windows Hello</button>
+          <div id="auth-status" style="margin-top:10px"></div>
+        </div>
+      </div>
+
+      <section style="margin-top:18px" class="card">
+        <h3>Log / Response</h3>
+        <pre id="log">Ready.</pre>
+      </section>
+    </div>
+
+    <script>
+      // Helper logger
+      const logEl = document.getElementById('log')
+      function log(...args){ logEl.textContent = args.map(a=>typeof a==='object'?JSON.stringify(a,null,2):String(a)).join(' ') }
+
+      // Utility: convert base64url <-> ArrayBuffer
+      function bufferToBase64Url(buffer) {
+        if (!buffer) return '';
+        const bytes = new Uint8Array(buffer);
+        let str = '';
+        for (const c of bytes) str += String.fromCharCode(c);
+        return btoa(str).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+      }
+      function base64UrlToBuffer(b64u) {
+        if (!b64u) return new ArrayBuffer(0);
+        const b64 = b64u.replace(/-/g,'+').replace(/_/g,'/');
+        const pad = b64.length % 4;
+        const padded = pad ? b64 + '='.repeat(4-pad) : b64;
+        const str = atob(padded);
+        const buf = new Uint8Array(str.length);
+        for(let i=0;i<str.length;i++) buf[i]=str.charCodeAt(i);
+        return buf.buffer;
+      }
+
+      async function register(){
+        const username = document.getElementById('reg-username').value || 'alice'
+        const displayName = document.getElementById('reg-displayname').value || 'Alice'
+        log('Starting registration for:', username);
+        
+        try {
+          // 1. Get registration options from server
+          log('1. Requesting registration options...');
+          const resp = await fetch('/register/options', {
+            method: 'POST',
+            headers: {'content-type':'application/json'},
+            body: JSON.stringify({ username, displayName })
+          });
+          
+          if (!resp.ok) {
+            const error = await resp.json();
+            throw new Error(error.error || 'Failed to get registration options');
+          }
+          
+          const opts = await resp.json();
+          log('2. Received options from server:', opts);
+
+          // 2. Convert options for WebAuthn API
+          opts.challenge = base64UrlToBuffer(opts.challenge);
+          opts.user.id = base64UrlToBuffer(opts.user.id);
+          if (opts.excludeCredentials) {
+            opts.excludeCredentials = opts.excludeCredentials.map(c => ({
+              ...c,
+              id: base64UrlToBuffer(c.id)
+            }));
+          }
+          
+          // 3. Create credential
+          log('3. Requesting credential creation...');
+          const cred = await navigator.credentials.create({ 
+            publicKey: opts 
+          });
+          log('4. Credential created:', cred);
+
+          // 4. Prepare verification data
+          const clientDataJSON = bufferToBase64Url(cred.response.clientDataJSON);
+          const attestationObject = bufferToBase64Url(cred.response.attestationObject);
+          const rawId = bufferToBase64Url(cred.rawId);
+          
+          // 5. Verify with server
+          log('5. Sending verification to server...');
+          const verifyResp = await fetch('/register/verify', {
+            method: 'POST',
+            headers: {'content-type':'application/json'},
+            body: JSON.stringify({
+              username,
+              attestation: {
+                id: rawId,
+                rawId,
+                type: cred.type,
+                response: {
+                  clientDataJSON,
+                  attestationObject
+                }
+              }
+            })
+          });
+          
+          if (!verifyResp.ok) {
+            const error = await verifyResp.json();
+            throw new Error(error.error || 'Failed to verify registration');
+          }
+          
+          const verifyJson = await verifyResp.json();
+          log('✅ Registration successful!', verifyJson);
+          return true;
+        } catch (err) {
+          log('❌ Registration failed:', err.name, '-', err.message);
+          throw err;
+        }
+      }
+
+      async function login(){
+        const username = document.getElementById('auth-username').value || 'alice'
+        log('Starting login for:', username);
+        
+        try {
+          // 1. Get login options from server
+          log('1. Requesting login options...');
+          const resp = await fetch('/login/options', {
+            method: 'POST',
+            headers: {'content-type':'application/json'},
+            body: JSON.stringify({ username })
+          });
+          
+          if (!resp.ok) {
+            const error = await resp.json();
+            throw new Error(error.error || 'Failed to get login options');
+          }
+          
+          const opts = await resp.json();
+          log('2. Received options from server:', opts);
+          
+          if (!opts.allowCredentials || opts.allowCredentials.length === 0) {
+            throw new Error('No credentials found for this username. Please register first.');
+          }
+
+          // 2. Convert options for WebAuthn API
+          opts.challenge = base64UrlToBuffer(opts.challenge);
+          opts.allowCredentials = opts.allowCredentials.map(c => ({
+            ...c,
+            id: base64UrlToBuffer(c.id)
+          }));
+          
+          // 3. Get assertion
+          log('3. Requesting credential assertion...');
+          const assertion = await navigator.credentials.get({
+            publicKey: opts
+          });
+          log('4. Got assertion:', assertion);
+
+          // 4. Prepare verification data
+          const authData = bufferToBase64Url(assertion.response.authenticatorData);
+          const clientDataJSON = bufferToBase64Url(assertion.response.clientDataJSON);
+          const signature = bufferToBase64Url(assertion.response.signature);
+          const userHandle = assertion.response.userHandle ? bufferToBase64Url(assertion.response.userHandle) : null;
+          
+          // 5. Verify with server
+          log('5. Sending verification to server...');
+          const verifyResp = await fetch('/login/verify', {
+            method: 'POST',
+            headers: {'content-type':'application/json'},
+            body: JSON.stringify({
+              username,
+              assertion: {
+                id: bufferToBase64Url(assertion.rawId),
+                rawId: bufferToBase64Url(assertion.rawId),
+                type: assertion.type,
+                response: {
+                  clientDataJSON,
+                  authData,
+                  signature,
+                  userHandle
+                }
+              }
+            })
+          });
+          
+          if (!verifyResp.ok) {
+            const error = await verifyResp.json();
+            throw new Error(error.error || 'Failed to verify login');
+          }
+          
+          const verifyJson = await verifyResp.json();
+          log('✅ Login successful!', verifyJson);
+          return true;
+        } catch (err) {
+          log('❌ Login failed:', err.name, '-', err.message);
+          throw err;
+        }
+      }
+
+      // Support check button
+      document.getElementById('btn-check').addEventListener('click', async () => {
+        const supportEl = document.getElementById('support-result');
+        try {
+          if (!window.PublicKeyCredential) {
+            throw new Error('WebAuthn is not supported in this browser');
+          }
+          const supported = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+          const result = `✅ WebAuthn is supported! Platform authenticator available: ${supported}`;
+          supportEl.textContent = result;
+          log(result);
+        } catch(err) {
+          const result = `❌ ${err.message}`;
+          supportEl.textContent = result;
+          log(result);
+        }
+      });
+
+      // Register button
+      document.getElementById('btn-register').addEventListener('click', async ()=>{
+        const btn = document.getElementById('btn-register');
+        const status = document.getElementById('reg-status');
+        try {
+          btn.disabled = true;
+          status.innerHTML = '⏳ Starting registration...';
+          log('1. Checking WebAuthn support...');
+          
+          if (!window.PublicKeyCredential) {
+            throw new Error('WebAuthn is not supported in this browser');
+          }
+          
+          const supported = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+          if (!supported) {
+            throw new Error('Windows Hello/Platform authenticator is not available');
+          }
+          
+          log('2. Starting registration process...');
+          await register();
+          
+          status.innerHTML = '✅ Registration successful! You can now login.';
+          document.getElementById('auth-username').value = document.getElementById('reg-username').value;
+          log('✅ Registration complete - ready for login');
+        } catch(err) {
+          console.error('Registration error:', err);
+          status.innerHTML = `❌ Registration failed: ${err.message}`;
+          log('Registration error:', err);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      // Login button
+      document.getElementById('btn-login').addEventListener('click', async ()=>{
+        const btn = document.getElementById('btn-login');
+        try {
+          btn.disabled = true;
+          log('1. Starting authentication...');
+          await login();
+          log('✅ Login successful!');
+        } catch(err) {
+          console.error('Login error:', err);
+          log('❌ Login failed:', err.name, '-', err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    </script>
+  </body>
+</html>
